@@ -64,3 +64,10 @@ Nálezy přesné i blízké návaznosti zobrazují **v horní části detailu v�
 - Rozdílné hodnoty `altitude` ve společném bodu se automaticky neslučují. Pokud má počáteční bod navazující čáry `altitude` a konce jsou jen blízko (nikoli identické), sloučení se zablokuje. `smooth` na začátku připojované čáry zůstává pouze ke kontrole.
 - Jiné neznámé vnitřní direktivy stále blokují automatický zásah. Obracení čar s ID a typu `border` zůstává zakázané.
 - Přibylo sedm regresních testů pro atributy na krajních i vnitřních bodech, kombinaci se `smooth`, slučování a konflikt výšek.
+
+## Verze 13: kontrola orientace stěn
+
+- Ve filtru **Orientace stěn** jsou kandidáti z jednoduchých uzavřených obrysů. Žlutá šipka ukazuje současnou volnou stranu, zelená navrženou. Celý scrap ukáže okolní kresbu.
+- Schválený přepočet obrátí pořadí bodů, pořadí Bézierových úseků a jejich řídicí body. Přesune místní subtype k příslušnému úseku a altitude i vnitřní smooth s příslušným bodem. Stávající -reverse se při této opravě zachová. Samostatná normalizace -reverse on zůstává dostupná.
+- Otevřené, samoprotínající se nebo nejednoznačně napojené obrysy se automaticky neposuzují. Kandidáti s ID, neznámou direktivou, smooth na krajním bodu nebo shodným prvním a posledním bodem zůstávají jen ke kontrole.
+- Opravy se zapisují společným příkazem pro schválené změny se zálohou a kontrolou změněných souborů.
