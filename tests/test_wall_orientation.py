@@ -39,7 +39,7 @@ class WallOrientationTests(unittest.TestCase):
             path = root / "wall.th2"
             path.write_text(
                 "scrap sample\nline wall -close on -reverse on\n"
-                "  0 0\n  10 0\n  10 10\n  0 10\nendline\nendscrap\n",
+                "  0 0\n  10 0\n  10 10\n  0 10\n  0 0\nendline\nendscrap\n",
                 encoding="utf-8",
             )
             with patch.object(inspector, "ROOT", root), patch.object(inspector, "CACHE", {}):
@@ -47,5 +47,5 @@ class WallOrientationTests(unittest.TestCase):
                 self.assertEqual(len(candidates), 1)
                 self.assertTrue(candidates[0]["reverse_on"])
                 inspector.apply_fixes([candidates[0]["id"]])
-                self.assertIn("line wall -close on -reverse on\n  0 10", path.read_text())
+                self.assertIn("line wall -close on -reverse on\n  0 0\n  0 10", path.read_text())
                 self.assertFalse(any(f.get("orientation") for f in inspector.scan()["findings"]))
