@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 from kontrola_th2_smycek_v6 import flatten, detect, dist
 from wall_orientation import inspect as inspect_wall_contours, trace
 
-SKIP={'data','_therion_zalohy','záloha','zaloha'}
+SKIP={'data','_therion_zalohy','záloha','zaloha','zálohy','zalohy','backup'}
 CLOSURE_TYPES={'chimney','pit','border','rock-border'}
 ROOT=None
 CACHE={}
@@ -789,7 +789,11 @@ def apply_fixes(ids):
             lines[row-1]=''
         new=''.join(lines).encode(obj['encoding'])
         changes.append((path,rel,original,new,fs))
-    folder=ROOT/'_Therion_zalohy'/datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
+    therion_root=Path(r'C:\Therion').resolve()
+    project=ROOT.resolve()
+    backup_base=(therion_root/'Zálohy'/project.relative_to(therion_root)
+                 if project.is_relative_to(therion_root) else ROOT/'_Therion_zalohy')
+    folder=backup_base/datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
     folder.mkdir(parents=True,exist_ok=False)
     for path,rel,original,new,fs in changes:
         dest=folder/rel;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(original)
