@@ -203,7 +203,7 @@ def reverse_body(shape, source_lines, orientation=False):
         raise ValueError('Nejednoznačná hlavička')
     if options_signature(shape) is None:
         raise ValueError('Nepodporované parametry hlavičky')
-    if len(shape['nodes'])<2 or shape['nodes'][0]['p']==shape['nodes'][-1]['p']:
+    if len(shape['nodes'])<2 or (shape['nodes'][0]['p']==shape['nodes'][-1]['p'] and not (orientation and shape['close'])):
         raise ValueError('Uzavřená nebo příliš krátká čára')
     groups,error=point_groups(shape,source_lines,allow_subtype=orientation)
     if groups is None:raise ValueError(error)
