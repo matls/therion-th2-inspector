@@ -71,3 +71,5 @@ Nálezy přesné i blízké návaznosti zobrazují **v horní části detailu v�
 - Schválený přepočet obrátí pořadí bodů, pořadí Bézierových úseků a jejich řídicí body. Přesune místní subtype k příslušnému úseku a altitude i vnitřní smooth s příslušným bodem. Stávající -reverse se při této opravě zachová. Samostatná normalizace -reverse on zůstává dostupná.
 - Otevřené, samoprotínající se nebo nejednoznačně napojené obrysy se automaticky neposuzují. Kandidáti s ID, neznámou direktivou, smooth na krajním bodu nebo shodným prvním a posledním bodem bez -close on zůstávají jen ke kontrole.
 - Opravy se zapisují společným příkazem pro schválené změny se zálohou a kontrolou změněných souborů.
+
+U projektů pod C:\Therion ukládá inspektor zálohy do C:\Therion\Zálohy pod relativní cestou projektu. U projektů jinde používá _Therion_zalohy ve složce projektu.
