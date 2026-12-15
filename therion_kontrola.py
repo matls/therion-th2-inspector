@@ -7,8 +7,9 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import urlparse
 from kontrola_th2_smycek_v6 import flatten, detect, dist
+from wall_orientation import inspect as inspect_wall_contours, trace
 
-SKIP={'data','_therion_zalohy','záloha','zaloha'}
+SKIP={'data','_therion_zalohy','záloha','zaloha','zálohy','zalohy','backup'}
 CLOSURE_TYPES={'chimney','pit','border','rock-border'}
 ROOT=None
 CACHE={}
@@ -62,7 +63,7 @@ def options_signature(shape):
         result[key]=val
     return (shape['type'], tuple(sorted(result.items())))
 
-def point_groups(shape, source_lines):
+def point_groups(shape, source_lines, allow_subtype=False):
     """Read geometry and supported point attributes without losing their owner.
 
     altitude and smooth directives following an anchor belong to that anchor.
@@ -75,7 +76,9 @@ def point_groups(shape, source_lines):
         tokens=line.strip().split()
         if '#' in line or not tokens:
             return None,f'ř. {row}: komentář nebo prázdný řádek'
-        if tokens[0] in ('smooth','altitude'):
+        if tokens[0] in ('smooth','altitude') or (allow_subtype and tokens[0]=='subtype'):
+            if tokens[0]=='subtype' and len(tokens)!=2:
+                return None,f'ř. {row}: nepodporovaný subtype'
             if not groups:return None,f'ř. {row}: atribut před prvním bodem'
             if tokens[0]=='smooth' and tokens[1:] not in (['on'],['off']):
                 return None,f'ř. {row}: nepodporovaný smooth'
@@ -185,35 +188,63 @@ def merge_blockers(a, b, items, source_lines, near):
 
 REVERSE_TYPES={'wall','slope','pit','chimney','floor-step'}
 
-def reverse_body(shape, source_lines):
+def reverse_body(shape, source_lines, orientation=False):
     """Reversible, coordinate-exact geometry. Reject ambiguous directives.
 
     A smooth directive after an anchor belongs to that anchor, so its value
     moves with the anchor in the reversed sequence. A trailing smooth directive
     on the old first anchor would be unsafe at the new final anchor if omitted.
     """
-    if shape['type'] not in REVERSE_TYPES or shape['id'] or shape['close']:
+    if shape['type'] not in REVERSE_TYPES or shape['id'] or (shape['close'] and not orientation):
         raise ValueError('Nepodporovaný typ, ID nebo uzavřená čára')
-    if '-reverse on' not in shape['header'].split('#')[0]:
+    if not orientation and '-reverse on' not in shape['header'].split('#')[0]:
         raise ValueError('Obrácení se povoluje jen pro explicitní -reverse on')
-    if shape['header'].split().count('-reverse')!=1 or '#' in source_lines[shape['start']-1]:
+    if '#' in source_lines[shape['start']-1]:
         raise ValueError('Nejednoznačná hlavička')
     if options_signature(shape) is None:
         raise ValueError('Nepodporované parametry hlavičky')
-    if len(shape['nodes'])<2 or shape['nodes'][0]['p']==shape['nodes'][-1]['p']:
+    if len(shape['nodes'])<2 or (shape['nodes'][0]['p']==shape['nodes'][-1]['p'] and not (orientation and shape['close'])):
         raise ValueError('Uzavřená nebo příliš krátká čára')
-    groups,error=point_groups(shape,source_lines)
+    groups,error=point_groups(shape,source_lines,allow_subtype=orientation)
     if groups is None:raise ValueError(error)
     anchors=[{'tokens':g['tokens'], 'attrs':g['attrs'],
               'smooth':next((val[0] for key,raw,val in g['attrs'] if key=='smooth'),None)} for g in groups]
     # Interpreting smooth is ambiguous at the new initial/final anchor.
     # Internal smooth can be moved with its anchor, preserving its value.
-    if anchors[0]['smooth'] or anchors[-1]['smooth']:
+    # The explicit closing anchor doubles the start point. Keep smooth off
+    # at that closing anchor when both adjacent cubic handles meet the seam.
+    first, last = shape['segments'][0], shape['segments'][-1]
+    seam = first['points'][0]
+    preserve_seam_smooth = (
+        orientation and shape['close'] and not anchors[0]['smooth']
+        and anchors[-1]['smooth'] == 'off'
+        and first['kind'] == last['kind'] == 'bezier'
+        and first['points'][1] == last['points'][-2] == last['points'][-1] == seam
+    )
+    if (anchors[0]['smooth'] or anchors[-1]['smooth']) and not preserve_seam_smooth:
         raise ValueError('smooth na krajním bodu vyžaduje ruční kontrolu')
     indent='  '
     newline='\r\n' if source_lines[shape['start']-1].endswith('\r\n') else '\n'
     lines=[indent+' '.join(anchors[-1]['tokens'][-2:])+newline]
-    lines.extend(raw for key,raw,val in anchors[-1]['attrs'])
+    default_subtype=dict(options_signature(shape)[1]).get('-subtype','bedrock')
+    segment_subtypes=[]
+    active_subtype=default_subtype
+    for anchor in anchors:
+        active_subtype=next((val[0] for key,raw,val in anchor['attrs'] if key=='subtype'),active_subtype)
+        segment_subtypes.append(active_subtype)
+    output_subtype=default_subtype
+    def add_attributes(index, segment):
+        nonlocal output_subtype
+        lines.extend(raw for key,raw,val in anchors[index]['attrs']
+                     if key != 'subtype' and not (
+                         preserve_seam_smooth and index == len(anchors)-1 and key == 'smooth'))
+        if preserve_seam_smooth and index == 0:
+            lines.extend(raw for key,raw,val in anchors[-1]['attrs'] if key == 'smooth')
+        if orientation and segment is not None and segment_subtypes[segment]!=output_subtype:
+            output_subtype=segment_subtypes[segment]
+            lines.append(indent+'subtype '+output_subtype+newline)
+
+    add_attributes(len(anchors)-1,len(anchors)-2)
     for i in range(len(anchors)-2,-1,-1):
         old=anchors[i+1]['tokens']
         if len(old)==6:
@@ -221,7 +252,7 @@ def reverse_body(shape, source_lines):
         else:
             toks=anchors[i]['tokens'][-2:]
         lines.append(indent+' '.join(toks)+newline)
-        lines.extend(raw for key,raw,val in anchors[i]['attrs'])
+        add_attributes(i,i-1 if i else (len(anchors)-1 if shape['close'] else None))
     # Ensure reversibility of all geometric segments with no tolerance loss.
     old_segments=shape['segments']
     expected=[]
@@ -231,7 +262,7 @@ def reverse_body(shape, source_lines):
     parsed=[]
     for line in lines[1:]:
         toks=line.split()
-        if toks[:1] in (['smooth'],['altitude']):continue
+        if toks[:1] in (['smooth'],['altitude'],['subtype']):continue
         pts=[cursor,toks[-2:]] if len(toks)==2 else [cursor,toks[:2],toks[2:4],toks[-2:]]
         parsed.append(pts);cursor=toks[-2:]
     if len(parsed)!=len(expected) or any(
@@ -267,6 +298,55 @@ def find_reversals(path, shapes, source_lines):
             'reason':reason,'shape_key':sh['key'],'close_setting':sh['close_setting'],
             'endpoints_equal':False})
     return results
+
+def find_wall_orientation(path, shapes, source_lines):
+    """Offer explicit approval for walls pointing outside a simple contour."""
+    by_scrap={}
+    for shape in shapes:
+        if shape['type']!='wall' or shape['end'] is None or len(shape['nodes'])<2:
+            continue
+        header=shape['header']
+        options=dict(re.findall(r"(-reverse|-outline|-close)\s+(\S+)",header))
+        if options.get('-outline')=='none':
+            continue
+        rows=[tuple(shape['nodes'][0]['p'])]
+        rows.extend(tuple(value for point in seg['points'][1:] for value in point)
+                    for seg in shape['segments'])
+        by_scrap.setdefault(shape['scrap_index'],[]).append(
+            (shape, options, trace(rows,shape['close'])))
+    for group in by_scrap.values():
+        reviewed,_=inspect_wall_contours([(sh['start'],opts,points) for sh,opts,points in group])
+        shapes_by_line={sh['start']:(sh,opts) for sh,opts,_ in group}
+        for item in reviewed:
+            if item['status']!='review':
+                continue
+            sh,opts=shapes_by_line[item['line']]
+            seam_preview = None
+            safe=True
+            reason='Volný prostor podle uzavřeného obrysu leží vpravo. Návrh fyzicky otočí body a Bézierovy úseky.'
+            try:
+                allowed={'-reverse','-outline','-close','-subtype','-visibility','-clip'}
+                signature=options_signature(sh)
+                if signature is None or set(dict(signature[1]))-allowed:
+                    raise ValueError('hlavička obsahuje nejednoznačné nebo nepodporované atributy')
+                reversed_body = reverse_body(sh,source_lines,orientation=True)
+                if reversed_body[-1].strip() == 'smooth off' and source_lines[sh['end']-2].strip() == 'smooth off':
+                    reason += ' Uzávěr i smooth off zůstávají na stejném bodě. Křivky mají shodný obrys.'
+                    seam_preview = {
+                        'before': ''.join(source_lines[sh['start']-1:sh['end']]),
+                        'after': source_lines[sh['start']-1] + ''.join(reversed_body) + source_lines[sh['end']-1],
+                    }
+            except ValueError as exc:
+                safe=False
+                reason+=' Ruční kontrola: '+str(exc)
+            x,y=sh['nodes'][0]['p']
+            yield {'id':hashlib.sha1(f'{path}:{sh["start"]}:wall-orientation'.encode()).hexdigest()[:16],
+                   'file':str(path.relative_to(ROOT)),'scrap':sh['scrap'],'type':'wall',
+                   'line_id':sh['id'],'start':sh['start'],'row':sh['start'],'first_row':None,
+                   'kind':'reverse','orientation':True,'seam_preview':seam_preview,'reverse_on':opts.get('-reverse')=='on',
+                   'x':x,'y':y,'safe':safe,'reason':reason,'shape_key':sh['key'],
+                   'close_setting':sh['close_setting'],'endpoints_equal':sh['nodes'][0]['p']==sh['nodes'][-1]['p']}
+
 
 def parse_file(path):
     raw=path.read_bytes(); encoding='utf-8-sig' if raw.startswith(b'\xef\xbb\xbf') else 'utf-8'
@@ -345,6 +425,7 @@ def parse_file(path):
         elif cmd=='endscrap':scrap=''
     endline()
     findings.extend(find_reversals(path,shapes,lines))
+    findings.extend(find_wall_orientation(path,shapes,lines))
     findings.extend(find_joins(path,shapes,lines))
     findings.extend(find_chains(path,findings,shapes))
     return {'shapes':shapes,'findings':findings,'lines':lines,'encoding':encoding,'hash':hashlib.sha256(raw).hexdigest()}
@@ -534,26 +615,94 @@ def preview(file,shape_key,x,y,scope,other_key=None,chain_keys=None):
             pts=seg['points'];flat=flatten(tuple(pts),0.8) if seg['kind']=='bezier' else pts
             if scope not in ('all','line') and not any(abs(p[0]-x)<300 and abs(p[1]-y)<300 for p in flat):continue
             segs.append({'points':flat,'handles':pts if s['key']==shape_key and seg['kind']=='bezier' else None})
-        if segs:out.append({'key':s['key'],'segments':segs,'selected':s['key']==shape_key,'other':s['key']==other_key or s['key'] in (chain_keys or [])[1:],'type':s['type'], 'endpoints':[s['nodes'][0]['p'],s['nodes'][-1]['p']] if s['nodes'] else [],'chain_index':(chain_keys.index(s['key']) if chain_keys and s['key'] in chain_keys else -1)})
+        if segs:out.append({'key':s['key'],'segments':segs,'selected':s['key']==shape_key,'other':s['key']==other_key or s['key'] in (chain_keys or [])[1:],'reverse_on': bool(re.search(r'(?:^|\s)-reverse\s+on(?:\s|$)', s['header'])),'type':s['type'], 'endpoints':[s['nodes'][0]['p'],s['nodes'][-1]['p']] if s['nodes'] else [],'chain_index':(chain_keys.index(s['key']) if chain_keys and s['key'] in chain_keys else -1)})
     return out
 
 HTML=r'''<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Therion – kontrola TH2</title><style>
 :root{font-family:system-ui,Segoe UI,sans-serif;color:#182536;background:#f4f6f9}*{box-sizing:border-box}body{margin:0;display:flex;flex-direction:column;height:100dvh}header{background:#17283d;color:white;padding:6px 16px;display:flex;align-items:center;gap:14px;flex-wrap:nowrap;flex:none;min-height:40px}header h2{margin:0;font-size:19px;line-height:1.25;white-space:nowrap}header small{color:#c8d4e3;font-size:12px}header .project-info{display:flex;align-items:center;gap:14px;flex:1;min-width:0;white-space:nowrap}header #root{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}header #excluded{flex:none;white-space:nowrap}header #excluded{opacity:.85}main{display:grid;grid-template-columns:minmax(280px,380px) 1fr;flex:1;min-height:0}aside{overflow:auto;border-right:1px solid #ccd4df;background:white;padding:12px}section{min-width:0;overflow:auto;padding:16px}button,select,input{font:inherit}button{border:1px solid #c2ccd8;background:white;border-radius:7px;padding:7px 11px;cursor:pointer}button:hover{background:#e8f0fa}button.primary{background:#1463a0;color:white;border-color:#1463a0}button.danger{background:#9b3535;color:white}button:disabled{opacity:.45;cursor:default}.entry{border:1px solid #d6dfe8;padding:10px;border-radius:9px;margin:8px 0;cursor:pointer}.entry.active{border:2px solid #1870b9;background:#edf6ff}.entry strong{display:block}.meta{font-size:12px;color:#617082;overflow-wrap:anywhere}.pill{display:inline-block;padding:2px 7px;background:#e7edf5;border-radius:6px;font-size:12px}.warn{color:#a32f2f}.good{color:#137a50}#canvas{width:100%;height:min(62vh,610px);border:1px solid #cad4df;background:white;border-radius:10px;touch-action:none;cursor:grab}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}.panel{background:white;border:1px solid #d7dfe9;border-radius:10px;padding:14px;margin-bottom:12px}.panel p{margin:6px 0}.spacer{flex:1}#status{white-space:pre-wrap;font-size:13px}.blockers{margin-top:8px;padding:9px 12px;background:#fff3f1;border-left:3px solid #c34c43;border-radius:5px;font-size:13px;line-height:1.5}.blockers strong{display:block;margin-bottom:3px}.blockers ul{margin:3px 0 0;padding-left:20px}.hidden{display:none}label{cursor:pointer}@media(max-width:950px){header{flex-wrap:wrap;gap:4px 12px}header .project-info{flex-basis:100%;flex-wrap:wrap;gap:3px 10px}header #root{flex-basis:100%}header #excluded{white-space:normal}}@media(max-width:760px){body{height:auto;min-height:100dvh}header{padding:8px 12px}header h2{font-size:18px}main{display:block;height:auto;min-height:0}aside{max-height:35vh}#canvas{height:45vh}}</style></head><body>
-<header><h2>Therion · kontrola kresby · v12</h2><div class="project-info"><small id="root"></small><small id="excluded"></small></div></header><main><aside><div class="toolbar"><button onclick="rescan()">Znovu prohledat</button><span id="count"></span><small id="repairCount" class="meta"></small></div><input id="filter" placeholder="Hledat soubor, scrap, ID…" style="width:100%;padding:8px" oninput="renderList()"><div class="toolbar"><select id="kind" onchange="renderList()"><option value="">Všechny nálezy</option><option value="reverse">Obrácení -reverse on</option><option value="dup">Duplicitní body</option><option value="loop">Smyčky</option><option value="open">Chybějící uzavření</option><option value="merge">Přesné návaznosti (dvojice)</option><option value="chain">Celé řetězce</option><option value="near">Blízké konce (spojení s korekcí)</option></select><select id="repairFilter" onchange="renderList()"><option value="">Všechny možnosti</option><option value="safe">Lze opravit</option><option value="review">Pouze kontrola</option></select><select id="decisionFilter" onchange="renderList()"><option value="">Všechna rozhodnutí</option><option value="fix">Ke změně</option><option value="later">Neprohlédnuté</option><option value="skip">Přeskočené</option></select></div><div id="list"></div></aside><section><div class="panel"><strong id="heading">Vyber nález vlevo</strong><div id="blockers" class="blockers hidden"></div><p class="meta" id="detail"></p><div class="toolbar"><label><input type="checkbox" id="surround" checked onchange="draw()"> Okolní čáry</label><button onclick="zoom(0.6)">+ Přiblížit</button><button onclick="zoom(1.6)">− Oddálit</button><button onclick="resetView()">Vycentrovat</button><button onclick="fullScrap()">Celý scrap</button></div><svg id="canvas" viewBox="0 0 900 550" xmlns="http://www.w3.org/2000/svg"></svg><p class="meta">Červená: původní čára · zelená přerušovaná: návrh opravy Bézierovy smyčky nebo návaznosti blízkých konců · tyrkysová přerušovaná: navržené uzavření · šedá: okolí · oranžová: táhla Bézierových křivek · červený kroužek: nález. Posouvání tažením myši, zoom kolečkem.</p><div class="toolbar"><button onclick="choose('skip')">Přeskočit</button><button onclick="choose('later')">Později</button><button id="fix" class="primary" onclick="choose('fix')">Schválit odstranění bodu</button><span id="decision"></span></div></div><div class="panel"><strong>Hromadné opravy</strong><p class="meta">Blízké konce: při spojení se začátek navazující čáry přesune na přesný konec předchozí; řídicí body Bézierů zůstávají stejné. Zkontroluj zelený náhled. Uzavření je povoleno jen při přesné shodě prvního a posledního bodu. Zkontroluj náhled před schválením. U sousedních shodných bodů lze odstranit i celý Bézierův segment tvořící smyčku. Její tvar se tím změní; schvaluj jednotlivě.</p><div class="toolbar"><button onclick="exportCsv()">Export CSV</button><button onclick="showPlan()">Zobrazit plán změn</button><button class="danger" onclick="apply()">Zálohovat a provést schválené změny</button></div><div id="status"></div></div></section></main>
+<header><h2>Therion · kontrola kresby · v18</h2><div class="project-info"><small id="root"></small><small id="excluded"></small></div></header><main><aside><div class="toolbar"><button onclick="rescan()">Znovu prohledat</button><span id="count"></span><small id="repairCount" class="meta"></small></div><input id="filter" placeholder="Hledat soubor, scrap, ID…" style="width:100%;padding:8px" oninput="renderList()"><div class="toolbar"><select id="kind" onchange="renderList()"><option value="">Všechny nálezy</option><option value="orientation">Orientace stěn</option><option value="reverse">Obrácení -reverse on</option><option value="dup">Duplicitní body</option><option value="loop">Smyčky</option><option value="open">Chybějící uzavření</option><option value="merge">Přesné návaznosti (dvojice)</option><option value="chain">Celé řetězce</option><option value="near">Blízké konce (spojení s korekcí)</option></select><select id="repairFilter" onchange="renderList()"><option value="">Všechny možnosti</option><option value="safe">Lze opravit</option><option value="review">Pouze kontrola</option></select><select id="decisionFilter" onchange="renderList()"><option value="">Všechna rozhodnutí</option><option value="fix">Ke změně</option><option value="later">Neprohlédnuté</option><option value="skip">Přeskočené</option></select></div><div id="list"></div></aside><section><div class="panel"><strong id="heading">Vyber nález vlevo</strong><div id="blockers" class="blockers hidden"></div><details id="seamPreview" class="hidden"><summary>Porovnat zápis stěny před a po obrácení</summary><pre id="seamBefore"></pre><pre id="seamAfter"></pre></details><p class="meta" id="detail"></p><div class="toolbar"><label><input type="checkbox" id="surround" checked onchange="draw()"> Okolní čáry</label><button onclick="zoom(0.6)">+ Přiblížit</button><button onclick="zoom(1.6)">− Oddálit</button><button onclick="resetView()">Vycentrovat</button><button onclick="fullScrap()">Celý scrap</button></div><svg id="canvas" viewBox="0 0 900 550" xmlns="http://www.w3.org/2000/svg"></svg><p class="meta">Orientace stěny: žlutá šipka ukazuje současnou volnou stranu, zelená navrženou, šedá aktuální volnou stranu okolních stěn. · Červená: původní čára · zelená přerušovaná: návrh opravy Bézierovy smyčky nebo návaznosti blízkých konců · tyrkysová přerušovaná: navržené uzavření · šedá: okolí · oranžová: táhla Bézierových křivek · červený kroužek: nález. Posouvání tažením myši, zoom kolečkem.</p><div class="toolbar"><button onclick="choose('skip')">Přeskočit</button><button onclick="choose('later')">Později</button><button id="fix" class="primary" onclick="choose('fix')">Schválit odstranění bodu</button><span id="decision"></span></div></div><div class="panel"><strong>Hromadné opravy</strong><p class="meta">Blízké konce: při spojení se začátek navazující čáry přesune na přesný konec předchozí; řídicí body Bézierů zůstávají stejné. Zkontroluj zelený náhled. Uzavření je povoleno jen při přesné shodě prvního a posledního bodu. Zkontroluj náhled před schválením. U sousedních shodných bodů lze odstranit i celý Bézierův segment tvořící smyčku. Její tvar se tím změní; schvaluj jednotlivě.</p><div class="toolbar"><button onclick="exportCsv()">Export CSV</button><button onclick="showPlan()">Zobrazit plán změn</button><button class="danger" onclick="apply()">Zálohovat a provést schválené změny</button></div><div id="status"></div></div></section></main>
 <script>
-let data=[], decisions={}, selected=null, shapes=[], view=null, full=false, dragging=null;
+let data=[], decisions={}, selected=null, shapes=[], view=null, full=false, dragging=null, overview=null, previewRequest=0, decisionKey="", pendingDecisions=new Set();
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path,body){let r=await fetch(path,{method:body?'POST':'GET',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});let v=await r.json();if(!r.ok)throw Error(v.error||r.status);return v}
-async function init(){let r=await api('/api/scan');data=r.findings;$('root').textContent=r.root+' · '+r.files+' souborů';$('root').title=$('root').textContent;$('excluded').textContent='Vyloučeno: '+r.excluded_folders.join(' · ');$('excluded').title=$('excluded').textContent;$('root').title=r.root+' · '+r.files+' souborů';$('excluded').title='Vyloučené složky včetně podadresářů: '+r.excluded_folders.join(' · ');$('count').textContent=data.length+' nálezů';$('repairCount').textContent=data.filter(f=>f.safe).length+' opravitelných / '+data.filter(f=>!f.safe).length+' ke kontrole';try{decisions=JSON.parse(localStorage.getItem('therion_decisions_'+r.root)||'{}')}catch(e){}for(let f of data){if(!f.safe)delete decisions[f.id]}renderList();if(data.length)selectItem(data[0].id);if(r.errors.length)$('status').textContent=r.errors.join('\n')}
-function save(){localStorage.setItem('therion_decisions_'+$('root').textContent.split(' · ')[0],JSON.stringify(decisions))}
+async function init(){let r=await api('/api/scan');data=r.findings;$('root').textContent=r.root+' · '+r.files+' souborů';$('root').title=$('root').textContent;$('excluded').textContent='Vyloučeno: '+r.excluded_folders.join(' · ');$('excluded').title=$('excluded').textContent;$('root').title=r.root+' · '+r.files+' souborů';$('excluded').title='Vyloučené složky včetně podadresářů: '+r.excluded_folders.join(' · ');$('count').textContent=data.length+' nálezů';$('repairCount').textContent=data.filter(f=>f.safe).length+' opravitelných / '+data.filter(f=>!f.safe).length+' ke kontrole';decisionKey='therion_decisions_'+r.root;try{decisions=JSON.parse(localStorage.getItem(decisionKey)||'{}')}catch(e){decisions={}}for(let id of r.skipped)decisions[id]='skip';for(let f of data){if(!f.safe&&decisions[f.id]==='fix')delete decisions[f.id]}renderList();if(data.length)selectItem(data[0].id);if(r.errors.length)$('status').textContent=r.errors.join('\n')}
+function save(){localStorage.setItem(decisionKey,JSON.stringify(decisions))}
 function affected(f){return f.kind==='chain'?f.chain_keys:((f.kind==='merge'||f.kind==='near')?[f.shape_key,f.other_key]:[f.shape_key])}
 function conflicts(f){if(!f.safe)return [];let mine=affected(f);return data.filter(o=>o.id!==f.id&&decisions[o.id]==='fix'&&(['merge','near','chain','reverse'].includes(f.kind)||['merge','near','chain','reverse'].includes(o.kind))&&affected(o).some(k=>mine.includes(k))).map(o=>o)}
 function conflictLabel(f){let c=conflicts(f);return c.length?'Konflikt se schváleným návrhem: '+c.map(o=>o.kind==='chain'?'řetězec '+o.start:o.kind+' ř. '+o.start).join(', '):''}
-function renderList(){let q=$('filter').value.toLowerCase(),k=$('kind').value,d=$('decisionFilter').value,repair=$('repairFilter').value;let arr=data.filter(f=>(!k||f.kind===k)&&(!repair||(repair==='safe'?f.safe:!f.safe))&&(!d||(decisions[f.id]||'later')===d)&&(!q||[f.file,f.scrap,f.line_id,f.type,f.row].join(' ').toLowerCase().includes(q)));$('list').innerHTML=arr.map(f=>`<div class="entry ${selected===f.id?'active':''}" onclick="selectItem('${f.id}')"><strong>${f.kind==='reverse'?'Obrátit směr čáry':f.kind==='dup'?'Duplicitní bod':f.kind==='open'?'Chybí uzavření':f.kind==='merge'?'Sloučení čar':f.kind==='chain'?'Sloučení řetězce':f.kind==='near'?'Blízké konce':'Smyčka'} <span class="pill">${esc(decisions[f.id]||'později')}</span></strong><div class="meta">${esc(f.file)}<br>${esc(f.scrap)} · ${esc(f.type)} ${esc(f.line_id)} · ř. ${f.row}${f.first_row?' / '+f.first_row:''}</div><small class="${f.safe&&!conflicts(f).length?'good':'warn'}">${f.kind==='reverse'?(f.safe?'Lze obrátit':'Pouze kontrola'):f.kind==='open'?'Možnost uzavřít':f.kind==='near'?'Odchylka '+f.gap+(f.safe?' (lze schválit)':' (jen kontrola)'):f.kind==='chain'?'Řetězec '+f.chain_keys.length+' čar':f.kind==='merge'?(f.safe?'Lze schválit sloučení':'Pouze kontrola sloučení'):f.safe?'Lze schválit':'Pouze kontrola'}${conflictLabel(f)?'<br>'+esc(conflictLabel(f)):''}</small></div>`).join('')||'<p>Žádné nálezy.</p>'}
-async function selectItem(id){selected=id;let f=data.find(x=>x.id===id);if(!f)return;full=false;$('heading').textContent=(f.kind==='reverse'?'Obrátit směr čáry':f.kind==='dup'?'Duplicitní bod':f.kind==='open'?'Chybí uzavření':f.kind==='merge'?'Přesná návaznost':f.kind==='chain'?'Celý řetězec':f.kind==='near'?'Blízké konce':'Bézierova smyčka')+' · '+f.type+' '+(f.line_id||'bez ID');$('detail').textContent=(f.kind==='chain'?'Řetězec '+f.chain_keys.length+' čar · ':'')+f.file+' · scrap '+f.scrap+' · line řádek '+f.start+' · nález řádek '+f.row+(f.first_row?' / '+f.first_row:'')+' · XY '+f.x+', '+f.y+' · -close '+f.close_setting+' · '+(f.reason||'')+' · koncové body '+(f.endpoints_equal?'shodné':'rozdílné')+(f.gap!==undefined?' · odchylka '+f.gap:'');let blockers=(f.blockers||[]);let box=$('blockers');if((f.kind==='merge'||f.kind==='near')&&!f.safe){box.classList.remove('hidden');box.innerHTML='<strong>Proč nelze sloučit automaticky:</strong><ul>'+blockers.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>'}else{box.classList.add('hidden');box.innerHTML=''};$('fix').disabled=!f.safe||conflicts(f).length>0;$('fix').textContent=f.kind==='reverse'?'Schválit obrácení čáry (-reverse on → bez reverse)':f.kind==='open'?'Schválit uzavření (-close on)':(f.kind==='merge'||f.kind==='near')?'Schválit spojení čar':f.kind==='chain'?'Schválit celý řetězec ('+f.chain_keys.length+' čar)':f.kind==='loop'?'Schválit navrženou opravu smyčky':'Schválit odstranění bodu / smyčky';$('decision').textContent='Rozhodnutí: '+(decisions[id]||'později')+(conflictLabel(f)?' · '+conflictLabel(f):'');view=null;await draw();renderList()}
-async function draw(){let f=data.find(x=>x.id===selected);if(!f)return;shapes=await api('/api/preview',{id:f.id,scope:full?'all':f.kind==='chain'?'line':$('surround').checked?'near':'line'});if(!view){if(f.kind==='chain'&&shapes.length){let pts=shapes.flatMap(x=>x.segments.flatMap(z=>z.points));if(pts.length){let xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]);let x=Math.min(...xs),y=Math.min(...ys),w=Math.max(30,Math.max(...xs)-x),h=Math.max(20,Math.max(...ys)-y);view={x:x-w*.15,y:y-h*.15,w:w*1.3,h:h*1.3}}else resetView()}else resetView()}renderSvg()}
+function visibleFindings(){let q=$('filter').value.toLowerCase(),k=$('kind').value,d=$('decisionFilter').value,repair=$('repairFilter').value;return data.filter(f=>(!k||(f.orientation?"orientation":f.kind)===k)&&(!repair||(repair==='safe'?f.safe:!f.safe))&&(!d||(decisions[f.id]||'later')===d)&&(!q||[f.file,f.scrap,f.line_id,f.type,f.row].join(' ').toLowerCase().includes(q)))}
+function renderList(){$('list').innerHTML=visibleFindings().map(f=>`<div class="entry ${selected===f.id?'active':''}" onclick="selectItem('${f.id}')"><strong>${f.orientation?'Orientace stěny':f.kind==='reverse'?'Obrátit směr čáry':f.kind==='dup'?'Duplicitní bod':f.kind==='open'?'Chybí uzavření':f.kind==='merge'?'Sloučení čar':f.kind==='chain'?'Sloučení řetězce':f.kind==='near'?'Blízké konce':'Smyčka'} <span class="pill">${esc(decisions[f.id]||'později')}</span></strong><div class="meta">${esc(f.file)}<br>${esc(f.scrap)} · ${esc(f.type)} ${esc(f.line_id)} · ř. ${f.row}${f.first_row?' / '+f.first_row:''}</div><small class="${f.safe&&!conflicts(f).length?'good':'warn'}">${f.kind==='reverse'?(f.safe?'Lze obrátit':'Pouze kontrola'):f.kind==='open'?'Možnost uzavřít':f.kind==='near'?'Odchylka '+f.gap+(f.safe?' (lze schválit)':' (jen kontrola)'):f.kind==='chain'?'Řetězec '+f.chain_keys.length+' čar':f.kind==='merge'?(f.safe?'Lze schválit sloučení':'Pouze kontrola sloučení'):f.safe?'Lze schválit':'Pouze kontrola'}${conflictLabel(f)?'<br>'+esc(conflictLabel(f)):''}</small></div>`).join('')||'<p>Žádné nálezy.</p>'}
+function renderSeamPreview(f) {
+    $('seamPreview').classList.toggle('hidden', !f.seam_preview);
+    $('seamPreview').open = false;
+    $('seamBefore').textContent = f.seam_preview ? 'Původní zápis\n' + f.seam_preview.before : '';
+    $('seamAfter').textContent = f.seam_preview ? 'Po obrácení\n' + f.seam_preview.after : '';
+}
+async function selectItem(id){selected=id;let f=data.find(x=>x.id===id);if(!f)return;full=false;renderSeamPreview(f);$('heading').textContent=(f.orientation?'Orientace stěny':f.kind==='reverse'?'Obrátit směr čáry':f.kind==='dup'?'Duplicitní bod':f.kind==='open'?'Chybí uzavření':f.kind==='merge'?'Přesná návaznost':f.kind==='chain'?'Celý řetězec':f.kind==='near'?'Blízké konce':'Bézierova smyčka')+' · '+f.type+' '+(f.line_id||'bez ID');$('detail').textContent=(f.kind==='chain'?'Řetězec '+f.chain_keys.length+' čar · ':'')+f.file+' · scrap '+f.scrap+' · line řádek '+f.start+' · nález řádek '+f.row+(f.first_row?' / '+f.first_row:'')+' · XY '+f.x+', '+f.y+' · -close '+f.close_setting+' · '+(f.reason||'')+' · koncové body '+(f.endpoints_equal?'shodné':'rozdílné')+(f.gap!==undefined?' · odchylka '+f.gap:'');let blockers=(f.blockers||[]);let box=$('blockers');if((f.kind==='merge'||f.kind==='near')&&!f.safe){box.classList.remove('hidden');box.innerHTML='<strong>Proč nelze sloučit automaticky:</strong><ul>'+blockers.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ul>'}else{box.classList.add('hidden');box.innerHTML=''};$('fix').disabled=!f.safe||conflicts(f).length>0;$('fix').textContent=f.orientation?'Schválit přepočet směru stěny':f.kind==='reverse'?'Schválit obrácení čáry (-reverse on → bez reverse)':f.kind==='open'?'Schválit uzavření (-close on)':(f.kind==='merge'||f.kind==='near')?'Schválit spojení čar':f.kind==='chain'?'Schválit celý řetězec ('+f.chain_keys.length+' čar)':f.kind==='loop'?'Schválit navrženou opravu smyčky':'Schválit odstranění bodu / smyčky';$('decision').textContent='Rozhodnutí: '+(decisions[id]||'později')+(conflictLabel(f)?' · '+conflictLabel(f):'');view=null;overview=null;await draw();renderList()}
+function buildOverview(scrapShapes) {
+    const segments = scrapShapes.flatMap(shape => shape.segments);
+    if (!segments.length) return null;
+    let left = Infinity, bottom = Infinity, right = -Infinity, top = -Infinity;
+    for (const {points} of segments) {
+        for (const [x, y] of points) {
+            left = Math.min(left, x); right = Math.max(right, x);
+            bottom = Math.min(bottom, y); top = Math.max(top, y);
+        }
+    }
+    const scale = Math.min(196 / Math.max(1, right - left), 100 / Math.max(1, top - bottom));
+    const xAt = x => 106 + (x - (left + right) / 2) * scale;
+    const yAt = y => 76 - (y - (bottom + top) / 2) * scale;
+    const lines = segments.map(({points}) =>
+        '<polyline points="' + points.map(([x, y]) => xAt(x).toFixed(2) + ',' + yAt(y).toFixed(2)).join(' ') + '"/>'
+    ).join('');
+    return {xAt, yAt, lines};
+}
+function renderOverview(f) {
+    if (!overview) return '';
+    const {xAt, yAt, lines} = overview;
+    const left = Math.max(4, xAt(view.x)), right = Math.min(208, xAt(view.x + view.w));
+    const top = Math.max(24, yAt(view.y + view.h)), bottom = Math.min(128, yAt(view.y));
+    const frame = right > left && bottom > top
+        ? '<rect x="' + left + '" y="' + top + '" width="' + (right-left) + '" height="' + (bottom-top) + '" fill="#1870b9" fill-opacity=".09" stroke="#1870b9" stroke-width="1.5"/>'
+        : '';
+    return '<g transform="translate(676 12)" pointer-events="none">' +
+        '<rect width="212" height="132" rx="8" fill="white" fill-opacity=".96" stroke="#cad4df"/>' +
+        '<text x="9" y="16" font-size="12" fill="#182536">Celý scrap</text>' +
+        '<g fill="none" stroke="#617082" stroke-width="1.1">' + lines + '</g>' + frame +
+        '<circle cx="' + xAt(f.x) + '" cy="' + yAt(f.y) + '" r="3" fill="#d63135"/>' +
+        '</g>';
+}
+async function draw() {
+    const f = data.find(item => item.id === selected);
+    if (!f) return;
+    const request = ++previewRequest;
+    const scope = full ? 'all' : f.kind === 'chain' ? 'line' : $('surround').checked ? 'near' : 'line';
+    const preview = api('/api/preview', {id: f.id, scope});
+    const wholeScrap = overview ? null : scope === 'all' ? preview :
+        api('/api/preview', {id: f.id, scope: 'all'}).catch(() => null);
+    const [previewShapes, scrapShapes] = await Promise.all([preview, wholeScrap]);
+    if (request !== previewRequest) return;
+    shapes = previewShapes;
+    if (scrapShapes) overview = buildOverview(scrapShapes);
+    if (!view && (full || f.kind === 'chain')) {
+        const points = shapes.flatMap(shape => shape.segments.flatMap(segment => segment.points));
+        if (points.length) {
+            const xs = points.map(point => point[0]), ys = points.map(point => point[1]);
+            const x = Math.min(...xs), y = Math.min(...ys);
+            const w = Math.max(30, Math.max(...xs) - x), h = Math.max(20, Math.max(...ys) - y);
+            const padding = full ? .08 : .15;
+            view = {x: x-w*padding, y: y-h*padding, w: w*(1+2*padding), h: h*(1+2*padding)};
+        }
+    }
+    if (!view) resetView();
+    else renderSvg();
+}
+function fullScrap() {
+    full = true;
+    view = null;
+    return draw();
+}
 function resetView(){let f=data.find(x=>x.id===selected);if(!f)return;view={x:f.x-160,y:f.y-98,w:320,h:196};renderSvg()}
-function fullScrap(){full=true;view=null;api('/api/preview',{id:selected,scope:'all'}).then(s=>{shapes=s;let pts=s.flatMap(x=>x.segments.flatMap(z=>z.points));if(pts.length){let xs=pts.map(p=>p[0]),ys=pts.map(p=>p[1]),xmin=Math.min(...xs),xmax=Math.max(...xs),ymin=Math.min(...ys),ymax=Math.max(...ys);let w=Math.max(30,xmax-xmin),h=Math.max(20,ymax-ymin);view={x:xmin-w*.08,y:ymin-h*.08,w:w*1.16,h:h*1.16}}renderSvg()})}
 function renderSvg(){if(!view)return;let f=data.find(x=>x.id===selected);let svg=$('canvas');let {x,y,w,h}=view;let aspect=900/550;if(w/h>aspect){let nh=w/aspect;y-=(nh-h)/2;h=nh}else{let nw=h*aspect;x-=(nw-w)/2;w=nw}view={x,y,w,h};let xx=p=>(900*(p[0]-x)/w).toFixed(2),yy=p=>(550-550*(p[1]-y)/h).toFixed(2);let out='';for(let s of shapes){for(let seg of s.segments){let p=seg.points;if(p.length<2)continue;out+=`<polyline points="${p.map(q=>xx(q)+','+yy(q)).join(' ')}" fill="none" stroke="${f.kind==='chain'&&s.chain_index>=0?['#d63135','#1485c5','#16a085','#c08427','#8b5cf6'][s.chain_index%5]:s.selected?'#d63135':s.other?'#1485c5':'#a8b0b9'}" stroke-width="${s.selected||s.other?3:1.4}" stroke-linejoin="round"/>`;if(s.selected&&seg.handles){let c=seg.handles;for(let pair of [[c[0],c[1]],[c[2],c[3]]])out+=`<line x1="${xx(pair[0])}" y1="${yy(pair[0])}" x2="${xx(pair[1])}" y2="${yy(pair[1])}" stroke="#dc9b32" stroke-width="1" stroke-dasharray="4 3"/>`;for(let q of [c[1],c[2]])out+=`<circle cx="${xx(q)}" cy="${yy(q)}" r="3" fill="#dc9b32"/>`}}}if(f.kind==='loop' && f.proposed_points){let p=f.proposed_points;let ps=[];for(let j=0;j<=80;j++){let t=j/80,u=1-t;ps.push([u*u*u*p[0][0]+3*u*u*t*p[1][0]+3*u*t*t*p[2][0]+t*t*t*p[3][0],u*u*u*p[0][1]+3*u*u*t*p[1][1]+3*u*t*t*p[2][1]+t*t*t*p[3][1]])}out+=`<polyline points="${ps.map(q=>xx(q)+','+yy(q)).join(' ')}" fill="none" stroke="#0e9b65" stroke-width="3.5" stroke-dasharray="7 3"/>`;}if(f.kind==='near'){
 let a=f.first_point,b=f.last_point;
 out+=`<line x1="${xx(a)}" y1="${yy(a)}" x2="${xx(b)}" y2="${yy(b)}" stroke="#e7a02d" stroke-width="3" stroke-dasharray="4 3"/>`;
@@ -565,10 +714,65 @@ curve.push([u*u*u*a[0]+3*u*u*t*q[1][0]+3*u*t*t*q[2][0]+t*t*t*q[3][0],u*u*u*a[1]+
 out+=`<polyline points="${curve.map(q=>xx(q)+','+yy(q)).join(' ')}" fill="none" stroke="#0e9b65" stroke-width="3" stroke-dasharray="7 3"/>`;
 }else if(ps.length>=2){out+=`<line x1="${xx(a)}" y1="${yy(a)}" x2="${xx(ps[ps.length-1])}" y2="${yy(ps[ps.length-1])}" stroke="#0e9b65" stroke-width="3" stroke-dasharray="7 3"/>`}
 }}
-if(f.kind==='open'){let sh=shapes.find(q=>q.selected);if(sh&&sh.endpoints.length===2){let a=sh.endpoints[0],b=sh.endpoints[1];out+=`<line x1="${xx(a)}" y1="${yy(a)}" x2="${xx(b)}" y2="${yy(b)}" stroke="#0d9488" stroke-width="3" stroke-dasharray="8 5"/>`}}out+=`<circle cx="${xx([f.x,f.y])}" cy="${yy([f.x,f.y])}" r="10" fill="none" stroke="#d63135" stroke-width="2.5"/><circle cx="${xx([f.x,f.y])}" cy="${yy([f.x,f.y])}" r="2.5" fill="#d63135"/>`;svg.innerHTML=out}
+if(f.orientation){
+for (const wall of shapes) {
+    if (wall.selected || wall.type !== 'wall') continue;
+    let arrow = '', bestLength = 0;
+    for (const {points} of wall.segments) {
+        if (points.length < 2) continue;
+        const i = Math.floor((points.length - 1) / 2);
+        const [ax, ay] = [+xx(points[i]), +yy(points[i])];
+        const [bx, by] = [+xx(points[i+1]), +yy(points[i+1])];
+        const x = (ax+bx)/2, y = (ay+by)/2;
+        const length = Math.hypot(bx-ax, by-ay);
+        if (length <= bestLength || x < 0 || x > 900 || y < 0 || y > 550) continue;
+        bestLength = length;
+        const sign = wall.reverse_on ? -1 : 1;
+        const dx = sign*(by-ay)/length, dy = -sign*(bx-ax)/length;
+        const tx = x+13*dx, ty = y+13*dy;
+        arrow = '<path d="M'+x+','+y+' L'+tx+','+ty+' M'+
+            (tx-4*dx-3*dy)+','+(ty-4*dy+3*dx)+' L'+tx+','+ty+' L'+
+            (tx-4*dx+3*dy)+','+(ty-4*dy-3*dx)+
+            '" fill="none" stroke="#73808d" stroke-width="1.6"/>';
+    }
+    out += arrow;
+}
+let sh=shapes.find(q=>q.selected);
+for(let seg of (sh?.segments||[])){
+ let p=seg.points;
+ let i=Math.floor((p.length-1)/2);
+ let [ax,ay]=[+xx(p[i]),+yy(p[i])], [bx,by]=[+xx(p[i+1]),+yy(p[i+1])];
+ let len=Math.hypot(bx-ax,by-ay);if(len<.1)continue;
+ let x=(ax+bx)/2,y=(ay+by)/2, sign=f.reverse_on?-1:1;
+ let nx=sign*(by-ay)/len,ny=-sign*(bx-ax)/len;
+ for(let [direction,color] of [[1,'#e7a02d'],[-1,'#0e9b65']]){
+  let dx=direction*nx,dy=direction*ny, tx=x+18*dx,ty=y+18*dy;
+  out+=`<path d="M${x},${y} L${tx},${ty} M${tx-6*dx-4*dy},${ty-6*dy+4*dx} L${tx},${ty} L${tx-6*dx+4*dy},${ty-6*dy-4*dx}" fill="none" stroke="${color}" stroke-width="2.5"/>`;
+ }
+}
+}
+if(f.kind==='open'){let sh=shapes.find(q=>q.selected);if(sh&&sh.endpoints.length===2){let a=sh.endpoints[0],b=sh.endpoints[1];out+=`<line x1="${xx(a)}" y1="${yy(a)}" x2="${xx(b)}" y2="${yy(b)}" stroke="#0d9488" stroke-width="3" stroke-dasharray="8 5"/>`}}out+=`<circle cx="${xx([f.x,f.y])}" cy="${yy([f.x,f.y])}" r="10" fill="none" stroke="#d63135" stroke-width="2.5"/><circle cx="${xx([f.x,f.y])}" cy="${yy([f.x,f.y])}" r="2.5" fill="#d63135"/>`;svg.innerHTML=out+renderOverview(f)}
 function zoom(f){if(!view)return;let cx=view.x+view.w/2,cy=view.y+view.h/2;view={x:cx-view.w*f/2,y:cy-view.h*f/2,w:view.w*f,h:view.h*f};renderSvg()}
 $('canvas').addEventListener('wheel',e=>{e.preventDefault();zoom(e.deltaY<0?.8:1.25)},{passive:false});$('canvas').addEventListener('pointerdown',e=>{dragging={x:e.clientX,y:e.clientY,v:{...view}};$('canvas').setPointerCapture(e.pointerId)});$('canvas').addEventListener('pointermove',e=>{if(!dragging)return;let r=$('canvas').getBoundingClientRect();view={...dragging.v,x:dragging.v.x-(e.clientX-dragging.x)*dragging.v.w/r.width,y:dragging.v.y+(e.clientY-dragging.y)*dragging.v.h/r.height};renderSvg()});$('canvas').addEventListener('pointerup',()=>dragging=null);
-function choose(v){if(!selected)return;let f=data.find(x=>x.id===selected);if(v==='fix'&&(!f.safe||conflicts(f).length)){ $('status').textContent=conflictLabel(f)||'Oprava není povolena';return;}decisions[selected]=v;save();$('decision').textContent='Rozhodnutí: '+v;renderList();if(v==='fix')selectItem(selected)}
+async function choose(v){const id=selected;if(!id||pendingDecisions.has(id))return;let f=data.find(x=>x.id===id);if(v==='fix'&&(!f.safe||conflicts(f).length)){ $('status').textContent=conflictLabel(f)||'Oprava není povolena';return;}const visible = v === 'fix' ? visibleFindings() : [];
+const index = visible.findIndex(item => item.id === selected);
+const next = index >= 0 ? visible[index + 1] : undefined;
+if (v === 'skip' || decisions[id] === 'skip') {
+    pendingDecisions.add(id);
+    try {
+        await api('/api/skip', {id, skipped: v === 'skip'});
+    } catch (error) {
+        $('status').textContent = 'Rozhodnutí se nepodařilo uložit: ' + error.message;
+        return;
+    } finally {
+        pendingDecisions.delete(id);
+    }
+}
+decisions[id]=v;save();if(selected===id)$('decision').textContent=v;renderList();if (next && selected===id) {
+    return selectItem(next.id).then(() => {
+        $('list').querySelector('.entry.active')?.scrollIntoView({block: 'nearest'});
+    }).catch(error => $('status').textContent = error.message);
+}}
 function selectedFixes(){return data.filter(f=>f.safe&&decisions[f.id]==='fix').map(f=>f.id)}
 function showPlan(){let a=data.filter(f=>selectedFixes().includes(f.id));$('status').textContent=a.length?`Připraveno ${a.length} schválených změn v ${new Set(a.map(f=>f.file)).size} souborech:\n`+a.map(f=>f.file+' · ř. '+f.row).join('\n'):'Žádné schválené bezpečné opravy.'}
 async function apply(){let ids=selectedFixes();if(!ids.length){$('status').textContent='Žádné schválené bezpečné opravy.';return}if(!confirm(`Zálohovat a změnit ${ids.length} nálezů? Změny se provedou přímo v původních souborech.`))return;try{let r=await api('/api/apply',{ids});$('status').textContent=JSON.stringify(r,null,2);decisions={};save();await init()}catch(e){$('status').textContent='CHYBA: '+e.message}}
@@ -577,6 +781,28 @@ async function rescan(){if(!confirm('Znovu načíst soubory? Rozhodnutí zůstan
 init().catch(e=>$('status').textContent=e.message);
 </script></body></html>'''
 
+SKIP_LOCK = threading.Lock()
+
+def skipped_findings(finding_id=None, skipped=False):
+    profile = Path(os.environ.get('LOCALAPPDATA') or Path.home())
+    project_key = hashlib.sha256(os.fsencode(os.path.normcase(str(ROOT)))).hexdigest()
+    path = profile / 'TherionTH2Inspector' / (project_key + '.json')
+    with SKIP_LOCK:
+        try:
+            choices = set(json.loads(path.read_text(encoding='utf-8')))
+        except FileNotFoundError:
+            choices = set()
+        if finding_id is not None:
+            if skipped:
+                choices.add(finding_id)
+            else:
+                choices.discard(finding_id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            draft = path.with_suffix('.tmp')
+            draft.write_text(json.dumps(sorted(choices)), encoding='utf-8')
+            draft.replace(path)
+        return sorted(choices)
+
 class Handler(BaseHTTPRequestHandler):
     def respond(self,code,obj):
         b=json.dumps(obj,ensure_ascii=False).encode('utf-8');self.send_response(code);self.send_header('Content-Type','application/json; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
@@ -584,7 +810,7 @@ class Handler(BaseHTTPRequestHandler):
         if urlparse(self.path).path=='/':
             b=HTML.encode();self.send_response(200);self.send_header('Content-Type','text/html; charset=utf-8');self.send_header('Content-Length',str(len(b)));self.end_headers();self.wfile.write(b)
         elif self.path=='/api/scan':
-            r=scan();r['root']=str(ROOT);self.respond(200,r)
+            r=scan();r['root']=str(ROOT);r['skipped']=skipped_findings();self.respond(200,r)
         else:self.respond(404,{'error':'Nenalezeno'})
     def do_POST(self):
         try:
@@ -594,6 +820,11 @@ class Handler(BaseHTTPRequestHandler):
                 f=next((f for o in CACHE.values() for f in o['findings'] if f['id']==req['id']),None)
                 if not f:raise ValueError('Nález nebyl nalezen')
                 self.respond(200,preview(f['file'],f['shape_key'],f['x'],f['y'],req.get('scope','near'),f.get('other_key'),f.get('chain_keys')))
+            elif route=='/api/skip':
+                finding_id = req['id']
+                if not any(f['id'] == finding_id for obj in CACHE.values() for f in obj['findings']):
+                    raise ValueError('Nález nebyl nalezen')
+                self.respond(200, skipped_findings(finding_id, req['skipped'] is True))
             elif route=='/api/apply':self.respond(200,apply_fixes(req['ids']))
             else:self.respond(404,{'error':'Neznámý požadavek'})
         except Exception as e:self.respond(400,{'error':str(e)})
@@ -674,8 +905,10 @@ def apply_fixes(ids):
             if f['kind'] in ('merge','near','chain'):continue
             if f['kind']=='reverse':
                 sh=next(sh for sh in obj['shapes'] if sh['key']==f['shape_key'])
-                body=reverse_body(sh,obj['lines'])
-                lines[sh['start']-1]=reversed_header(sh,obj['lines'])+''.join(body)+'endline'+('\r\n' if obj['lines'][sh['end']-1].endswith('\r\n') else '\n')
+                orientation=f.get('orientation',False)
+                body=reverse_body(sh,obj['lines'],orientation=orientation)
+                header=obj['lines'][sh['start']-1] if orientation else reversed_header(sh,obj['lines'])
+                lines[sh['start']-1]=header+''.join(body)+'endline'+('\r\n' if obj['lines'][sh['end']-1].endswith('\r\n') else '\n')
                 for row in range(sh['start']+1,sh['end']+1):lines[row-1]=''
                 continue
             if f['kind']=='open':
@@ -712,7 +945,11 @@ def apply_fixes(ids):
             lines[row-1]=''
         new=''.join(lines).encode(obj['encoding'])
         changes.append((path,rel,original,new,fs))
-    folder=ROOT/'_Therion_zalohy'/datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
+    therion_root=Path(r'C:\Therion').resolve()
+    project=ROOT.resolve()
+    backup_base=(therion_root/'Zálohy'/project.relative_to(therion_root)
+                 if project.is_relative_to(therion_root) else ROOT/'_Therion_zalohy')
+    folder=backup_base/datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
     folder.mkdir(parents=True,exist_ok=False)
     for path,rel,original,new,fs in changes:
         dest=folder/rel;dest.parent.mkdir(parents=True,exist_ok=True);dest.write_bytes(original)
