@@ -1,4 +1,4 @@
-# Therion TH2 Inspektor – verze 18 (experimentální)
+# Therion TH2 Inspektor – verze 20 (experimentální)
 
 Lokální Python/HTML nástroj pro hledání a schvalování oprav souborů `.th2`. Nejde o oficiální součást Therionu.
 
@@ -9,6 +9,14 @@ Lokální Python/HTML nástroj pro hledání a schvalování oprav souborů `.th
 3. V prohlížeči zkontroluj navržené opravy; teprve po kontrole použij **Zálohovat a provést schválené změny**.
 
 Ruční spuštění: `py therion_kontrola.py "C:\mapy\jeskyne" --near 1.0`. Přepínač `--near` určuje maximální vzdálenost navazujících konců v souřadnicových jednotkách TH2; pro vyšší bezpečnost používej nízkou toleranci.
+
+## Změny ve verzi 20
+
+- U otevřené čáry lze při obrácení přesunout krajní smooth off se stejným bodem, pokud přilehlý Bézierův řídicí bod leží přímo v tomto bodě.
+
+## Změny ve verzi 19
+
+- Slučování stěn zachovává podtyp každého úseku. Ve spoji podle potřeby vloží podtyp navazující stěny, včetně výchozího bedrock.
 
 ## Změny ve verzi 18
 

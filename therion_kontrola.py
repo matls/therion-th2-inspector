@@ -44,7 +44,7 @@ def bezier_loop_proposal(points):
             return proposal
     return None
 
-def options_signature(shape):
+def options_signature(shape, merging=False):
     """Return canonical line attributes or None for ambiguous headers.
 
     Every -option must have one value. We intentionally reject standalone
@@ -60,7 +60,8 @@ def options_signature(shape):
         key,val=opts[i:i+2]
         if not key.startswith('-') or val.startswith('-') or key in result or key=='-id':
             return None
-        result[key]=val
+        if not (merging and shape['type']=='wall' and key=='-subtype'):
+            result[key]=val
     return (shape['type'], tuple(sorted(result.items())))
 
 def point_groups(shape, source_lines, allow_subtype=False):
@@ -98,14 +99,15 @@ def point_groups(shape, source_lines, allow_subtype=False):
     return groups,None
 
 def merge_body_info(shape, source_lines):
-    groups,error=point_groups(shape,source_lines)
+    groups,error=point_groups(shape,source_lines,allow_subtype=shape['type']=='wall')
     if groups is None:return None,error
-    return {'groups':groups,'body':[line for g in groups for line in [g['coord'],*(a[1] for a in g['attrs'])]],
+    return {'groups':groups,
             'first_anchor_smooth':any(a[0]=='smooth' for a in groups[0]['attrs'])},None
 
 def joining_attributes(a,b,source_lines):
     """Return join-anchor attributes retained exactly once, or unsafe reason."""
-    ga,ea=point_groups(a,source_lines);gb,eb=point_groups(b,source_lines)
+    ga,ea=point_groups(a,source_lines,allow_subtype=a['type']=='wall')
+    gb,eb=point_groups(b,source_lines,allow_subtype=b['type']=='wall')
     if ga is None or gb is None:return None,ea or eb
     left={k:(raw,val) for k,raw,val in ga[-1]['attrs']}
     right={k:(raw,val) for k,raw,val in gb[0]['attrs']}
@@ -119,6 +121,16 @@ def joining_attributes(a,b,source_lines):
     extra=[]
     if 'altitude' in right and 'altitude' not in left:
         extra.append(right['altitude'][0])
+    if a['type']==b['type']=='wall' and options_signature(a) and options_signature(b):
+        left_subtype=dict(options_signature(a)[1]).get('-subtype','bedrock')
+        for group in ga[:-1]:
+            left_subtype=next((val[0] for key,raw,val in group['attrs'] if key=='subtype'),left_subtype)
+        right_default=dict(options_signature(b)[1]).get('-subtype','bedrock')
+        right_subtype=right.get('subtype')
+        value=right_subtype[1][0] if right_subtype else right_default
+        if value!=left_subtype:
+            newline='\r\n' if ga[-1]['coord'].endswith('\r\n') else '\n'
+            extra.append(right_subtype[0] if right_subtype else '  subtype '+value+newline)
     return extra,None
 
 def clean_merge_body(shape,source_lines):
@@ -156,6 +168,7 @@ def merge_blockers(a, b, items, source_lines, near):
     if oa is not None and ob is not None:
         for key in sorted(oa.keys() | ob.keys()):
             va=oa.get(key,'(neuvedeno)');vb=ob.get(key,'(neuvedeno)')
+            if key=='-subtype' and a['type']==b['type']=='wall':continue
             if va != vb: add(f"Rozdílný parametr {key}: čára ř. {a['start']} = {va}; čára ř. {b['start']} = {vb}")
     for label,sh in (("První",a),("Druhá",b)):
         if not clean_merge_body(sh,source_lines):
@@ -221,7 +234,18 @@ def reverse_body(shape, source_lines, orientation=False):
         and first['kind'] == last['kind'] == 'bezier'
         and first['points'][1] == last['points'][-2] == last['points'][-1] == seam
     )
-    if (anchors[0]['smooth'] or anchors[-1]['smooth']) and not preserve_seam_smooth:
+    # An open curve can keep smooth off on the same endpoint after reversal
+    # when each marked endpoint already has a coincident cubic handle.
+    open_endpoint_smooth = (
+        not shape['close']
+        and (not anchors[0]['smooth'] or (
+            anchors[0]['smooth']=='off' and first['kind']=='bezier'
+            and first['points'][0]==first['points'][1]))
+        and (not anchors[-1]['smooth'] or (
+            anchors[-1]['smooth']=='off' and last['kind']=='bezier'
+            and last['points'][-2]==last['points'][-1]))
+    )
+    if (anchors[0]['smooth'] or anchors[-1]['smooth']) and not (preserve_seam_smooth or open_endpoint_smooth):
         raise ValueError('smooth na krajním bodu vyžaduje ruční kontrolu')
     indent='  '
     newline='\r\n' if source_lines[shape['start']-1].endswith('\r\n') else '\n'
@@ -450,7 +474,7 @@ def find_joins(path,shapes,source_lines):
                 end=a['nodes'][-1]['p'];start=b['nodes'][0]['p'];gap=dist(end,start)
                 if gap>NEAR:continue
                 exact=(end==start)
-                signatures=(options_signature(a),options_signature(b))
+                signatures=(options_signature(a,merging=True),options_signature(b,merging=True))
                 attributes_match=signatures[0] is not None and signatures[0]==signatures[1]
                 # Exact joins have degree two; near joins must not intersect other
                 # endpoints within the tolerance and each must have one candidate.
@@ -507,7 +531,7 @@ def find_chains(path, findings, shapes):
         visited.update(nodes)
         if len(nodes)<3:continue
         members=[bykey[k] for k in nodes]
-        if len({(m['scrap_index'],options_signature(m)) for m in members})!=1:continue
+        if len({(m['scrap_index'],options_signature(m,merging=True)) for m in members})!=1:continue
         uid=hashlib.sha1(f'{path}:chain:{": ".join(nodes)}'.encode()).hexdigest()[:16]
         result.append({'id':uid,'file':str(path.relative_to(ROOT)),
             'scrap':members[0]['scrap'],'type':members[0]['type'],'line_id':'',
@@ -620,7 +644,7 @@ def preview(file,shape_key,x,y,scope,other_key=None,chain_keys=None):
 
 HTML=r'''<!doctype html><html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Therion – kontrola TH2</title><style>
 :root{font-family:system-ui,Segoe UI,sans-serif;color:#182536;background:#f4f6f9}*{box-sizing:border-box}body{margin:0;display:flex;flex-direction:column;height:100dvh}header{background:#17283d;color:white;padding:6px 16px;display:flex;align-items:center;gap:14px;flex-wrap:nowrap;flex:none;min-height:40px}header h2{margin:0;font-size:19px;line-height:1.25;white-space:nowrap}header small{color:#c8d4e3;font-size:12px}header .project-info{display:flex;align-items:center;gap:14px;flex:1;min-width:0;white-space:nowrap}header #root{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}header #excluded{flex:none;white-space:nowrap}header #excluded{opacity:.85}main{display:grid;grid-template-columns:minmax(280px,380px) 1fr;flex:1;min-height:0}aside{overflow:auto;border-right:1px solid #ccd4df;background:white;padding:12px}section{min-width:0;overflow:auto;padding:16px}button,select,input{font:inherit}button{border:1px solid #c2ccd8;background:white;border-radius:7px;padding:7px 11px;cursor:pointer}button:hover{background:#e8f0fa}button.primary{background:#1463a0;color:white;border-color:#1463a0}button.danger{background:#9b3535;color:white}button:disabled{opacity:.45;cursor:default}.entry{border:1px solid #d6dfe8;padding:10px;border-radius:9px;margin:8px 0;cursor:pointer}.entry.active{border:2px solid #1870b9;background:#edf6ff}.entry strong{display:block}.meta{font-size:12px;color:#617082;overflow-wrap:anywhere}.pill{display:inline-block;padding:2px 7px;background:#e7edf5;border-radius:6px;font-size:12px}.warn{color:#a32f2f}.good{color:#137a50}#canvas{width:100%;height:min(62vh,610px);border:1px solid #cad4df;background:white;border-radius:10px;touch-action:none;cursor:grab}.toolbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0}.panel{background:white;border:1px solid #d7dfe9;border-radius:10px;padding:14px;margin-bottom:12px}.panel p{margin:6px 0}.spacer{flex:1}#status{white-space:pre-wrap;font-size:13px}.blockers{margin-top:8px;padding:9px 12px;background:#fff3f1;border-left:3px solid #c34c43;border-radius:5px;font-size:13px;line-height:1.5}.blockers strong{display:block;margin-bottom:3px}.blockers ul{margin:3px 0 0;padding-left:20px}.hidden{display:none}label{cursor:pointer}@media(max-width:950px){header{flex-wrap:wrap;gap:4px 12px}header .project-info{flex-basis:100%;flex-wrap:wrap;gap:3px 10px}header #root{flex-basis:100%}header #excluded{white-space:normal}}@media(max-width:760px){body{height:auto;min-height:100dvh}header{padding:8px 12px}header h2{font-size:18px}main{display:block;height:auto;min-height:0}aside{max-height:35vh}#canvas{height:45vh}}</style></head><body>
-<header><h2>Therion · kontrola kresby · v18</h2><div class="project-info"><small id="root"></small><small id="excluded"></small></div></header><main><aside><div class="toolbar"><button onclick="rescan()">Znovu prohledat</button><span id="count"></span><small id="repairCount" class="meta"></small></div><input id="filter" placeholder="Hledat soubor, scrap, ID…" style="width:100%;padding:8px" oninput="renderList()"><div class="toolbar"><select id="kind" onchange="renderList()"><option value="">Všechny nálezy</option><option value="orientation">Orientace stěn</option><option value="reverse">Obrácení -reverse on</option><option value="dup">Duplicitní body</option><option value="loop">Smyčky</option><option value="open">Chybějící uzavření</option><option value="merge">Přesné návaznosti (dvojice)</option><option value="chain">Celé řetězce</option><option value="near">Blízké konce (spojení s korekcí)</option></select><select id="repairFilter" onchange="renderList()"><option value="">Všechny možnosti</option><option value="safe">Lze opravit</option><option value="review">Pouze kontrola</option></select><select id="decisionFilter" onchange="renderList()"><option value="">Všechna rozhodnutí</option><option value="fix">Ke změně</option><option value="later">Neprohlédnuté</option><option value="skip">Přeskočené</option></select></div><div id="list"></div></aside><section><div class="panel"><strong id="heading">Vyber nález vlevo</strong><div id="blockers" class="blockers hidden"></div><details id="seamPreview" class="hidden"><summary>Porovnat zápis stěny před a po obrácení</summary><pre id="seamBefore"></pre><pre id="seamAfter"></pre></details><p class="meta" id="detail"></p><div class="toolbar"><label><input type="checkbox" id="surround" checked onchange="draw()"> Okolní čáry</label><button onclick="zoom(0.6)">+ Přiblížit</button><button onclick="zoom(1.6)">− Oddálit</button><button onclick="resetView()">Vycentrovat</button><button onclick="fullScrap()">Celý scrap</button></div><svg id="canvas" viewBox="0 0 900 550" xmlns="http://www.w3.org/2000/svg"></svg><p class="meta">Orientace stěny: žlutá šipka ukazuje současnou volnou stranu, zelená navrženou, šedá aktuální volnou stranu okolních stěn. · Červená: původní čára · zelená přerušovaná: návrh opravy Bézierovy smyčky nebo návaznosti blízkých konců · tyrkysová přerušovaná: navržené uzavření · šedá: okolí · oranžová: táhla Bézierových křivek · červený kroužek: nález. Posouvání tažením myši, zoom kolečkem.</p><div class="toolbar"><button onclick="choose('skip')">Přeskočit</button><button onclick="choose('later')">Později</button><button id="fix" class="primary" onclick="choose('fix')">Schválit odstranění bodu</button><span id="decision"></span></div></div><div class="panel"><strong>Hromadné opravy</strong><p class="meta">Blízké konce: při spojení se začátek navazující čáry přesune na přesný konec předchozí; řídicí body Bézierů zůstávají stejné. Zkontroluj zelený náhled. Uzavření je povoleno jen při přesné shodě prvního a posledního bodu. Zkontroluj náhled před schválením. U sousedních shodných bodů lze odstranit i celý Bézierův segment tvořící smyčku. Její tvar se tím změní; schvaluj jednotlivě.</p><div class="toolbar"><button onclick="exportCsv()">Export CSV</button><button onclick="showPlan()">Zobrazit plán změn</button><button class="danger" onclick="apply()">Zálohovat a provést schválené změny</button></div><div id="status"></div></div></section></main>
+<header><h2>Therion · kontrola kresby · v20</h2><div class="project-info"><small id="root"></small><small id="excluded"></small></div></header><main><aside><div class="toolbar"><button onclick="rescan()">Znovu prohledat</button><span id="count"></span><small id="repairCount" class="meta"></small></div><input id="filter" placeholder="Hledat soubor, scrap, ID…" style="width:100%;padding:8px" oninput="renderList()"><div class="toolbar"><select id="kind" onchange="renderList()"><option value="">Všechny nálezy</option><option value="orientation">Orientace stěn</option><option value="reverse">Obrácení -reverse on</option><option value="dup">Duplicitní body</option><option value="loop">Smyčky</option><option value="open">Chybějící uzavření</option><option value="merge">Přesné návaznosti (dvojice)</option><option value="chain">Celé řetězce</option><option value="near">Blízké konce (spojení s korekcí)</option></select><select id="repairFilter" onchange="renderList()"><option value="">Všechny možnosti</option><option value="safe">Lze opravit</option><option value="review">Pouze kontrola</option></select><select id="decisionFilter" onchange="renderList()"><option value="">Všechna rozhodnutí</option><option value="fix">Ke změně</option><option value="later">Neprohlédnuté</option><option value="skip">Přeskočené</option></select></div><div id="list"></div></aside><section><div class="panel"><strong id="heading">Vyber nález vlevo</strong><div id="blockers" class="blockers hidden"></div><details id="seamPreview" class="hidden"><summary>Porovnat zápis stěny před a po obrácení</summary><pre id="seamBefore"></pre><pre id="seamAfter"></pre></details><p class="meta" id="detail"></p><div class="toolbar"><label><input type="checkbox" id="surround" checked onchange="draw()"> Okolní čáry</label><button onclick="zoom(0.6)">+ Přiblížit</button><button onclick="zoom(1.6)">− Oddálit</button><button onclick="resetView()">Vycentrovat</button><button onclick="fullScrap()">Celý scrap</button></div><svg id="canvas" viewBox="0 0 900 550" xmlns="http://www.w3.org/2000/svg"></svg><p class="meta">Orientace stěny: žlutá šipka ukazuje současnou volnou stranu, zelená navrženou, šedá aktuální volnou stranu okolních stěn. · Červená: původní čára · zelená přerušovaná: návrh opravy Bézierovy smyčky nebo návaznosti blízkých konců · tyrkysová přerušovaná: navržené uzavření · šedá: okolí · oranžová: táhla Bézierových křivek · červený kroužek: nález. Posouvání tažením myši, zoom kolečkem.</p><div class="toolbar"><button onclick="choose('skip')">Přeskočit</button><button onclick="choose('later')">Později</button><button id="fix" class="primary" onclick="choose('fix')">Schválit odstranění bodu</button><span id="decision"></span></div></div><div class="panel"><strong>Hromadné opravy</strong><p class="meta">Blízké konce: při spojení se začátek navazující čáry přesune na přesný konec předchozí; řídicí body Bézierů zůstávají stejné. Zkontroluj zelený náhled. Uzavření je povoleno jen při přesné shodě prvního a posledního bodu. Zkontroluj náhled před schválením. U sousedních shodných bodů lze odstranit i celý Bézierův segment tvořící smyčku. Její tvar se tím změní; schvaluj jednotlivě.</p><div class="toolbar"><button onclick="exportCsv()">Export CSV</button><button onclick="showPlan()">Zobrazit plán změn</button><button class="danger" onclick="apply()">Zálohovat a provést schválené změny</button></div><div id="status"></div></div></section></main>
 <script>
 let data=[], decisions={}, selected=null, shapes=[], view=null, full=false, dragging=null, overview=null, previewRequest=0, decisionKey="", pendingDecisions=new Set();
 const $=id=>document.getElementById(id), esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -874,27 +898,27 @@ def apply_fixes(ids):
                 rows=set(range(sh['start'],sh['end']+1))
                 if rows & occupied:raise ValueError('Překryv slučovaných bloků')
                 occupied |= rows
-                if options_signature(sh)!=options_signature(reference) or sh['id'] or options_signature(sh) is None:
+                if options_signature(sh,merging=True)!=options_signature(reference,merging=True) or sh['id'] or options_signature(sh) is None:
                     raise ValueError('Nekompatibilní atributy')
                 if sh['scrap_index']!=reference['scrap_index']:
                     raise ValueError('Čáry z různých scrapů')
                 if i and dist(members[i-1]['nodes'][-1]['p'],sh['nodes'][0]['p'])>NEAR:
                     raise ValueError('Návaznost už není platná')
-            def body_coords(sh):
+            joined=[obj['lines'][reference['start']-1]]
+            for index,sh in enumerate(members):
                 info,error=merge_body_info(sh,obj['lines'])
                 if info is None:raise ValueError('Nekompatibilní obsah line: '+str(error))
-                return info['body']
-            joined=[obj['lines'][reference['start']-1]]+body_coords(reference)
-            for prev,sh in zip(members,members[1:]):
-                if dist(prev['nodes'][-1]['p'],sh['nodes'][0]['p'])>NEAR:
-                    raise ValueError('Koncové body jsou mimo toleranci')
-                extra,error=joining_attributes(prev,sh,obj['lines'])
-                if error:raise ValueError('Nepřenositelné atributy napojovacího bodu: '+error)
-                # Add altitude from discarded first anchor, preserving its exact value.
-                joined+=extra
-                groups,error=point_groups(sh,obj['lines'])
-                if groups is None:raise ValueError(str(error))
-                joined += [line for g in groups[1:] for line in [g['coord'],*(x[1] for x in g['attrs'])]]
+                if index:
+                    extra,error=joining_attributes(members[index-1],sh,obj['lines'])
+                    if error:raise ValueError('Nepřenositelné atributy napojovacího bodu: '+error)
+                    joined.extend(extra)
+                groups=info['groups']
+                first_anchor=1 if index else 0
+                for anchor,group in enumerate(groups[first_anchor:],start=first_anchor):
+                    joined.append(group['coord'])
+                    # The last anchor of an intermediate line owns no outgoing segment.
+                    junction=anchor==len(groups)-1 and index<len(members)-1
+                    joined.extend(raw for key,raw,val in group['attrs'] if not (junction and key=='subtype'))
             newline='\r\n' if obj['lines'][reference['start']-1].endswith('\r\n') else '\n'
             joined+=['endline'+newline]
             lines[reference['start']-1]=''.join(joined)
