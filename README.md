@@ -1,4 +1,4 @@
-# Therion TH2 Inspector – verze 12 (experimentální)
+# Therion TH2 Inspector – verze 13 (experimentální)
 
 Lokální Python/HTML nástroj pro hledání a schvalování oprav souborů `.th2`. Nejde o oficiální součást Therionu.
 
